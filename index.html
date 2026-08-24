@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AR Game: เติมคำในช่องว่างด้วยการจีบมือ</title>
+    
+    <!-- Load Tailwind CSS for UI styling -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Load Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Kanit:wght@400;600;800&display=swap" rel="stylesheet">
+    
+    <!-- Load MediaPipe for Hand Tracking -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            font-family: 'Kanit', sans-serif;
+            background-color: #1a202c;
+        }
+        
+        #game-container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        canvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+        }
+
+        #video {
+            display: none; /* Hide raw video, we draw it via AR logic or just use hand coordinates */
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            background: rgba(15, 23, 42, 0.9);
+            z-index: 10;
+            color: white;
+            transition: opacity 0.5s;
+        }
+
+        .hidden-ui {
+            opacity: 0;
+            pointer-events: none;
+        }
+
+        .loader {
+            border: 6px solid #334155;
+            border-top: 6px solid #3b82f6;
+            border-radius: 50%;
+            width: 60px;
+            height: 60px;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body>
+
+    <div id="game-container">
+        <!-- UI Overlay for Loading and Start Menu -->
+        <div id="ui-layer">
+            <h1 class="text-5xl font-bold mb-6 text-blue-400 text-center drop-shadow-lg">AR Word Game</h1>
+            <p class="text-xl mb-8 text-center max-w-lg">ใช้กล้องเว็บแคมเพื่อเล่นเกม<br>ควบคุมโดยการนำ <b>"นิ้วโป้ง"</b> และ <b>"นิ้วชี้"</b> มาจีบติดกันเพื่อหยิบคำศัพท์</p>
+            
+            <div id="loading-box" class="flex flex-col items-center">
+                <div class="loader"></div>
+                <p id="status-text" class="text-xl font-semibold text-gray-300">กำลังโหลดโมเดล AR...</p>
+            </div>
+
+            <button id="start-btn" class="hidden px-8 py-4 bg-gradient-to-r from-blue-500 to-indigo-600 hover:from-blue-600 hover:to-indigo-700 rounded-full text-2xl font-bold shadow-xl transition-all transform hover:scale-105">
+                เริ่มเกม
+            </button>
+        </div>
+
+        <!-- Hidden Video Element for MediaPipe -->
+        <video id="video" autoplay playsinline></video>
+
+        <!-- Main Game Canvas -->
+        <canvas id="canvas"></canvas>
+    </div>
+
+    <script>
+        // Configuration & Logical Coordinate System
+        const logicalWidth = 1280;
+        const logicalHeight = 720;
+        
+        // DOM Elements
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const videoElement = document.getElementById('video');
+        const uiLayer = document.getElementById('ui-layer');
+        const statusText = document.getElementById('status-text');
+        const startBtn = document.getElementById('start-btn');
+        const loadingBox = document.getElementById('loading-box');
+
+        // Game State
+        let isGameRunning = false;
+        let isHandVisible = false;
+        let landmarksData = null;
+        let handX = logicalWidth / 2;
+        let handY = logicalHeight / 2;
+        let isPinching = false;
+        let wasPinching = false;
+        let draggingWord = null;
+        let gameWon = false;
+
+        // Image Assets
+        const bgImage = new Image();
+        bgImage.crossOrigin = "anonymous";
+        bgImage.src = 'https://i.postimg.cc/xdT3jVR0/r-pphaph-Codex-24-s-kh-2569-23-09-13.png';
+
+        // Words and Sentences Data
+        // ตัวเลือกคำศัพท์ จัดเรียงเป็นแถวเดียวที่ด้านบนสุด
+        const words = [
+            { text: "ช้าง", x: 190, y: 30, ox: 190, oy: 30, w: 140, h: 70, isDragging: false, placedBlank: null },
+            { text: "อ่าง", x: 370, y: 30, ox: 370, oy: 30, w: 140, h: 70, isDragging: false, placedBlank: null },
+            { text: "หาง", x: 550, y: 30, ox: 550, oy: 30, w: 140, h: 70, isDragging: false, placedBlank: null },
+            { text: "กาง", x: 730, y: 30, ox: 730, oy: 30, w: 140, h: 70, isDragging: false, placedBlank: null },
+            { text: "ฟาง", x: 910, y: 30, ox: 910, oy: 30, w: 140, h: 70, isDragging: false, placedBlank: null }
+        ];
+
+        const sentencesConfig = [
+            { parts: ["", "ตัวด่างเดินย่างตามทางมาที่", "น้ำ"], blanks: ["ช้าง", "อ่าง"] },
+            { parts: ["มันเอา", "วางข้างอ่างแล้วล้างคาง"], blanks: ["หาง"] },
+            { parts: ["พออาบเสร็จ", "หูเดินไปกิน", "ใต้ต้นยาง"], blanks: ["กาง", "ฟาง"] }
+        ];
+
+        let renderList = [];
+        let blanks = [];
+
+        function initLayout() {
+            renderList = [];
+            blanks = [];
+            const startY = 460; // เลื่อนเนื้อเรื่องมาด้านซ้ายล่าง
+            const lineSpacing = 105;
+            const leftMargin = 40; // วางชิดซ้ายมือ
+            
+            // Use offscreen canvas to measure text widths dynamically
+            let tmpCanvas = document.createElement('canvas');
+            let tmpCtx = tmpCanvas.getContext('2d');
+            tmpCtx.font = "bold 40px 'Kanit', sans-serif"; // ปรับให้ตรงกับขนาดวาดจริง
+
+            sentencesConfig.forEach((s, i) => {
+                let currentX = leftMargin; // เริ่มวาดจากด้านซ้าย
+                let currentY = startY + (i * lineSpacing);
+
+                s.parts.forEach((part, j) => {
+                    if (part !== "") {
+                        let tw = tmpCtx.measureText(part).width;
+                        renderList.push({ text: part, x: currentX, y: currentY });
+                        currentX += tw + 15;
+                    }
+                    if (j < s.blanks.length) {
+                        let bw = 140; // ความกว้างช่องว่าง
+                        let bh = 70;  // ความสูงช่องว่าง
+                        blanks.push({ 
+                            x: currentX, 
+                            y: currentY - 50, 
+                            w: bw, 
+                            h: bh, 
+                            expected: s.blanks[j], 
+                            currentWord: null 
+                        });
+                        currentX += bw + 15;
+                    }
+                });
+            });
+        }
+
+        // Handle Window Resize properly
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+        initLayout();
+
+        // Initialize MediaPipe Hands
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+
+        hands.onResults((results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                isHandVisible = true;
+                landmarksData = results.multiHandLandmarks[0];
+
+                const thumbTip = landmarksData[4];
+                const indexTip = landmarksData[8];
+
+                // Calculate center point between thumb and index
+                const midX = (thumbTip.x + indexTip.x) / 2;
+                const midY = (thumbTip.y + indexTip.y) / 2;
+
+                // Map coordinates to logical canvas size (Mirroring X axis)
+                handX = (1 - midX) * logicalWidth;
+                handY = midY * logicalHeight;
+
+                // Calculate distance for pinch detection
+                const dx = thumbTip.x - indexTip.x;
+                const dy = thumbTip.y - indexTip.y;
+                const distance = Math.sqrt(dx * dx + dy * dy);
+
+                // Threshold for pinching (Adjusted for comfort)
+                isPinching = distance < 0.07;
+            } else {
+                isHandVisible = false;
+                landmarksData = null;
+                isPinching = false;
+            }
+        });
+
+        // Initialize Camera
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+
+        // Start Camera Request when page loads to prepare AR
+        camera.start().then(() => {
+            loadingBox.classList.add('hidden');
+            startBtn.classList.remove('hidden');
+        }).catch(err => {
+            statusText.innerHTML = "ไม่สามารถเข้าถึงกล้องได้<br>โปรดอนุญาตให้ใช้งานกล้องเพื่อเล่นเกม";
+            statusText.style.color = "#ff4444";
+            loadingBox.querySelector('.loader').style.display = 'none';
+        });
+
+        startBtn.addEventListener('click', () => {
+            uiLayer.classList.add('hidden-ui');
+            isGameRunning = true;
+            requestAnimationFrame(gameLoop);
+        });
+
+        function updateGameLogic() {
+            if (!isGameRunning) return;
+
+            if (gameWon) return;
+
+            // Handle Grab (Transition from not pinching to pinching)
+            if (isPinching && !wasPinching) {
+                for (let i = words.length - 1; i >= 0; i--) {
+                    let w = words[i];
+                    // Check intersection with cursor
+                    if (handX >= w.x && handX <= w.x + w.w &&
+                        handY >= w.y && handY <= w.y + w.h) {
+                        
+                        draggingWord = w;
+                        w.isDragging = true;
+                        
+                        // If it was inside a blank, clear the blank
+                        if (w.placedBlank) {
+                            w.placedBlank.currentWord = null;
+                            w.placedBlank = null;
+                        }
+                        break; // Grab only one
+                    }
+                }
+            } 
+            // Handle Dragging
+            else if (isPinching && wasPinching) {
+                if (draggingWord) {
+                    draggingWord.x = handX - draggingWord.w / 2;
+                    draggingWord.y = handY - draggingWord.h / 2;
+                }
+            } 
+            // Handle Drop (Transition from pinching to not pinching)
+            else if (!isPinching && wasPinching) {
+                if (draggingWord) {
+                    let placed = false;
+                    for (let b of blanks) {
+                        // Simple bounding box intersection center point check
+                        let centerX = draggingWord.x + draggingWord.w / 2;
+                        let centerY = draggingWord.y + draggingWord.h / 2;
+
+                        if (centerX >= b.x && centerX <= b.x + b.w &&
+                            centerY >= b.y && centerY <= b.y + b.h) {
+                            
+                            // Snap if blank is empty
+                            if (b.currentWord === null) {
+                                draggingWord.x = b.x + (b.w - draggingWord.w) / 2;
+                                draggingWord.y = b.y + (b.h - draggingWord.h) / 2;
+                                b.currentWord = draggingWord;
+                                draggingWord.placedBlank = b;
+                                placed = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Return to original position if not snapped
+                    if (!placed) {
+                        draggingWord.x = draggingWord.ox;
+                        draggingWord.y = draggingWord.oy;
+                    }
+
+                    draggingWord.isDragging = false;
+                    draggingWord = null;
+                    checkWinCondition();
+                }
+            }
+
+            wasPinching = isPinching;
+        }
+
+        function checkWinCondition() {
+            let allCorrect = true;
+            for (let b of blanks) {
+                if (b.currentWord === null || b.currentWord.text !== b.expected) {
+                    allCorrect = false;
+                    break;
+                }
+            }
+            if (allCorrect) {
+                gameWon = true;
+            }
+        }
+
+        // Add mouse fallback support for desktop debugging without webcam
+        canvas.addEventListener('mousedown', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const scaleX = logicalWidth / canvas.width;
+            const scaleY = logicalHeight / canvas.height;
+            const scale = Math.max(scaleX, scaleY); // Due to our drawing scaling logic
+            
+            // To properly map mouse to scaled canvas:
+            const s = Math.min(canvas.width / logicalWidth, canvas.height / logicalHeight);
+            const offsetX = (canvas.width - logicalWidth * s) / 2;
+            const offsetY = (canvas.height - logicalHeight * s) / 2;
+            
+            handX = (e.clientX - rect.left - offsetX) / s;
+            handY = (e.clientY - rect.top - offsetY) / s;
+            isPinching = true;
+        });
+        canvas.addEventListener('mousemove', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const s = Math.min(canvas.width / logicalWidth, canvas.height / logicalHeight);
+            const offsetX = (canvas.width - logicalWidth * s) / 2;
+            const offsetY = (canvas.height - logicalHeight * s) / 2;
+            
+            handX = (e.clientX - rect.left - offsetX) / s;
+            handY = (e.clientY - rect.top - offsetY) / s;
+        });
+        canvas.addEventListener('mouseup', () => { isPinching = false; });
+        canvas.addEventListener('mouseleave', () => { isPinching = false; });
+
+        function renderGame() {
+            // Calculate dynamic scale to fit logically sized game inside window
+            const scale = Math.min(canvas.width / logicalWidth, canvas.height / logicalHeight);
+            const offsetX = (canvas.width - logicalWidth * scale) / 2;
+            const offsetY = (canvas.height - logicalHeight * scale) / 2;
+
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            ctx.save();
+            ctx.translate(offsetX, offsetY);
+            ctx.scale(scale, scale);
+
+            // 1. Draw Background Image
+            if (bgImage.complete && bgImage.width > 0) {
+                // Fill logical bounds
+                ctx.drawImage(bgImage, 0, 0, logicalWidth, logicalHeight);
+            } else {
+                ctx.fillStyle = "#2d3748";
+                ctx.fillRect(0, 0, logicalWidth, logicalHeight);
+            }
+
+            // 2. Draw Sentences (Text) - ใช้ขอบตัวหนังสือสีขาวเพื่อให้อ่านง่ายบนพื้นหลังสดใส
+            ctx.font = "bold 40px 'Kanit', sans-serif";
+            ctx.textAlign = "left";
+            ctx.textBaseline = "alphabetic";
+            renderList.forEach(item => {
+                ctx.lineWidth = 8; // ขอบหนาขึ้นให้อ่านง่ายบนพื้นหลังสีสดใส
+                ctx.strokeStyle = "#ffffff";
+                ctx.strokeText(item.text, item.x, item.y); // วาดขอบสีขาว
+                ctx.fillStyle = "#000000";
+                ctx.fillText(item.text, item.x, item.y); // วาดเนื้อสีดำ
+            });
+
+            // 3. Draw Blanks
+            blanks.forEach(b => {
+                ctx.beginPath();
+                ctx.roundRect(b.x, b.y, b.w, b.h, 15);
+                ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+                ctx.fill();
+                ctx.lineWidth = 3;
+                ctx.strokeStyle = "#2563eb"; // สีขอบช่องว่างเป็นสีน้ำเงิน
+                ctx.setLineDash([8, 6]);
+                ctx.stroke();
+                ctx.setLineDash([]);
+            });
+
+            // 4. Draw Words
+            // Draw non-dragging first
+            words.forEach(w => {
+                if (!w.isDragging) drawWordBlock(w);
+            });
+            // Draw dragging word on top
+            if (draggingWord) drawWordBlock(draggingWord);
+
+            // 5. Draw AR Hand / Cursor
+            if (isHandVisible && landmarksData) {
+                drawARHand();
+            } else {
+                // Fallback Cursor (e.g. mouse control)
+                drawCursor();
+            }
+
+            // 6. Draw Win State
+            if (gameWon) {
+                ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+                ctx.fillRect(0, 0, logicalWidth, logicalHeight);
+                ctx.font = "bold 100px 'Kanit', sans-serif";
+                ctx.fillStyle = "#4ade80"; // Green
+                ctx.textAlign = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText("🎉 คุณชนะแล้ว! 🎉", logicalWidth / 2, logicalHeight / 2);
+                ctx.textAlign = "left";
+                ctx.textBaseline = "alphabetic";
+            }
+
+            ctx.restore();
+            
+            // Draw letterbox bounds (black bars outside logical view)
+            ctx.fillStyle = "#000";
+            if (offsetX > 0) {
+                ctx.fillRect(0, 0, offsetX, canvas.height);
+                ctx.fillRect(canvas.width - offsetX, 0, offsetX, canvas.height);
+            }
+            if (offsetY > 0) {
+                ctx.fillRect(0, 0, canvas.width, offsetY);
+                ctx.fillRect(0, canvas.height - offsetY, canvas.width, offsetY);
+            }
+        }
+
+        function drawWordBlock(w) {
+            ctx.save();
+            ctx.shadowColor = "rgba(0,0,0,0.3)";
+            ctx.shadowBlur = 10;
+            ctx.shadowOffsetX = 4;
+            ctx.shadowOffsetY = 4;
+
+            ctx.beginPath();
+            ctx.roundRect(w.x, w.y, w.w, w.h, 15);
+            ctx.fillStyle = w.isDragging ? "#facc15" : "#3b82f6"; // Yellow if dragging, Blue normal
+            ctx.fill();
+            
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+
+            ctx.shadowColor = "transparent"; // Remove shadow for text
+            ctx.fillStyle = w.isDragging ? "#000000" : "#ffffff";
+            ctx.font = "bold 36px 'Kanit', sans-serif";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(w.text, w.x + w.w / 2, w.y + w.h / 2 + 3); // +3 adjustment for vertical center
+            ctx.restore();
+        }
+
+        function drawARHand() {
+            // Draw skeleton lines
+            const thumb = landmarksData[4];
+            const index = landmarksData[8];
+            
+            const tx = (1 - thumb.x) * logicalWidth;
+            const ty = thumb.y * logicalHeight;
+            const ix = (1 - index.x) * logicalWidth;
+            const iy = index.y * logicalHeight;
+
+            // Draw line between thumb and index
+            ctx.beginPath();
+            ctx.moveTo(tx, ty);
+            ctx.lineTo(ix, iy);
+            ctx.lineWidth = 5;
+            ctx.strokeStyle = isPinching ? "#22c55e" : "#ef4444"; // Green if pinch, Red if open
+            ctx.stroke();
+
+            // Draw dots at tips
+            ctx.beginPath();
+            ctx.arc(tx, ty, 8, 0, Math.PI * 2);
+            ctx.arc(ix, iy, 8, 0, Math.PI * 2);
+            ctx.fillStyle = "#ffffff";
+            ctx.fill();
+
+            // Draw interactive midpoint cursor
+            drawCursor();
+        }
+
+        function drawCursor() {
+            ctx.beginPath();
+            ctx.arc(handX, handY, isPinching ? 18 : 25, 0, Math.PI * 2);
+            ctx.fillStyle = isPinching ? "rgba(34, 197, 94, 0.7)" : "rgba(255, 255, 255, 0.4)";
+            ctx.fill();
+            ctx.lineWidth = 4;
+            ctx.strokeStyle = isPinching ? "#16a34a" : "#ffffff";
+            ctx.stroke();
+        }
+
+        // Main Loop
+        function gameLoop() {
+            updateGameLogic();
+            renderGame();
+            if (isGameRunning) {
+                requestAnimationFrame(gameLoop);
+            }
+        }
+    </script>
+</body>
+</html>
